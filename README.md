@@ -11,12 +11,12 @@ An SNMP exporter for Prometheus with a web UI. You add devices in the browser. W
 1. **Add / Refresh.** A full walk of `ifTable`/`ifXTable`, CISCO-PROCESS-MIB, CISCO-MEMORY-POOL-MIB, CISCO-SYSTEM-EXT-MIB (Nexus), ENTITY-SENSOR-MIB, CISCO-ENVMON-MIB, HOST-RESOURCES-MIB, UCD-SNMP-MIB, CISCO-FIREWALL-MIB and CISCO-REMOTE-ACCESS-MONITOR-MIB (ASA), and BGP4-MIB.
 2. **Select.** The device page lists every object with a checkbox. By default physical ports that are up and all health objects are ticked. Ports that are down and VLAN interfaces are not.
 3. **Poll.** Only ticked objects, in batches of up to 40 OIDs per GET (three ports per request). For a 48-port switch with 10 ticked ports that is 4 small requests per interval. Every poll also reads `sysUpTime` and the `ifName`/`ifAlias` of the ticked ports, so Zirox can check that the values still belong to the right port (see "Data you can trust" below).
-4. **Refresh.** A new full walk, on demand or on schedule (Settings → Scheduled refresh, e.g. weekly at night; off by default). New ports are highlighted and ticked right away if they are up (configurable). Missing ones are marked and no longer polled. Your ticks are kept: ports are matched by name (`ifName`), not by `ifIndex`.
+4. **Refresh.** A new full walk, on demand or on schedule (Settings → Scheduled refresh, e.g. weekly at night; off by default). New ports are highlighted and ticked right away if they are up (configurable). Missing ones are marked and no longer polled. Your ticks are kept: ports are matched by name (`ifName`), not by `ifIndex`. A device that was down when you added it is tried again every 10 minutes until its first walk succeeds.
 
 ### Data you can trust
 
 - **Port renumbering.** After a reload or a module swap a device may give a port another `ifIndex`. Each poll compares the `ifName` at the polled index with the name found at discovery. If they differ, that port's values are withheld (no traffic is written under the wrong name) and Zirox runs a Refresh by itself, at most once per 15 minutes per device.
-- **Restarts.** When `sysUpTime` goes down, the device restarted: Zirox notes it in the change log, exports `zirox_device_last_restart_timestamp_seconds` and refreshes the device.
+- **Restarts.** When `sysUpTime` goes down, the device restarted: Zirox notes it in the change log, exports `zirox_device_last_restart_timestamp_seconds` and refreshes the device. This also works when the device was unreachable for a while during the restart. If ticked ports or sensors are still missing after that Refresh (line cards and stack members come up later), it is repeated after 5, 15 and 30 minutes.
 - **Lost packets.** Requests are independent: if one of them gets no answer, only its objects are affected, the poll is marked partial (`zirox_poll_partial`) and their previous values are repeated once so graphs keep no hole.
 - **Port descriptions.** The `ifAlias` label on counters stays as discovered so a changed description does not split the graph; the live description is in `zirox_if_info`.
 - **Clear errors.** Failures say what happened and what to check: no answer (ACL, with the address Zirox sends from), access refused (`authorizationError`, community view, `@` in the community), unknown v3 user, wrong v3 password, no route (Docker network), and so on.
@@ -50,7 +50,7 @@ The interval is set in seconds at three levels; the most specific wins:
 | Poll profile | Poll profiles (defaults: Fast 6 s, Normal 60 s, Slow 300 s) |
 | Global | Settings (default 60 s) |
 
-Changes apply immediately, without a restart. The minimum is 5 s. If a device does not answer, its interval is stretched for a while (2×, 4×… up to 10 minutes) so an unreachable host is not hammered. At most 128 polls and 32 full walks run at the same time (`ZIROX_MAX_POLLS`, `ZIROX_MAX_DISCOVERY`). These limit concurrent work, not the number of devices: other devices wait a fraction of a second for their turn. See "How many devices" below.
+Changes apply immediately, without a restart. The minimum is 5 s. If a device does not answer, its interval is stretched for a while (2×, 4×… up to 2 minutes) so an unreachable host is not hammered. At most 128 polls and 32 full walks run at the same time (`ZIROX_MAX_POLLS`, `ZIROX_MAX_DISCOVERY`). These limit concurrent work, not the number of devices: other devices wait a fraction of a second for their turn. See "How many devices" below.
 
 ## Install
 
@@ -371,7 +371,7 @@ A table metric gets the labels `index` and `name`; a single value has no labels.
 
 - **Download backup**: the database and the encryption key as one `.tar.gz` with a `RESTORE.txt`. Restoring it on a new server (stop Zirox, extract into `/var/lib/zirox`, start) moves everything: devices, ticks, credentials, users, change log. If the key is set by `ZIROX_SECRET_KEY`, it is not in the archive; set the same value on the new server.
 - **Export configuration**: settings, credentials (without secrets unless you ask), poll profiles, port rules, custom OIDs and devices with their ticked ports and roles, as YAML you can keep in git.
-- **Import configuration**: upload or paste such a file, press **Preview** to see every change and any problem, then **Import**. Devices match by name or address; ticks and roles are restored on known devices, and new devices get them after their first discovery. Port rules in the file replace the current ones. The database is backed up before the import.
+- **Import configuration**: upload or paste such a file, press **Preview** to see every change and any problem, then **Import**. Devices match by name or address; ticks and roles are restored on known devices, and new devices get them after their first discovery (objects not listed under `polled` stay unticked). Port rules in the file replace the current ones. The database is backed up before the import.
 
 ## Change log
 

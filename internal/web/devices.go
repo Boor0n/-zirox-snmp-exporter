@@ -461,7 +461,9 @@ func (s *Server) deviceCard(w http.ResponseWriter, r *http.Request) {
 	}
 	byCat := map[string]*ObjectGroup{}
 	var nNew, nMissing int
+	shown := make([]string, 0, len(objs))
 	for _, o := range objs {
+		shown = append(shown, strconv.FormatInt(o.ID, 10))
 		cat := snmpx.CategoryOf(o.Kind)
 		g, ok := byCat[cat]
 		if !ok {
@@ -500,6 +502,7 @@ func (s *Server) deviceCard(w http.ResponseWriter, r *http.Request) {
 		"New": nNew, "Missing": nMissing, "Credential": cred, "SampleCount": sampleCount(snap),
 		"Wizard": r.URL.Query().Get("wizard") == "1", "Rates": s.en.DeviceRates(d.ID), "Tabs": tabs,
 		"History": s.en.History(d.ID), "Known": s.knownDevices(d.ID),
+		"Shown": strings.Join(shown, ","),
 	})
 }
 
@@ -601,7 +604,24 @@ func (s *Server) deviceSelection(w http.ResponseWriter, r *http.Request) {
 			sel[n] = true
 		}
 	}
-	before, _ := s.st.Objects(id)
+	before, err := s.st.Objects(id)
+	if err != nil {
+		redirectErr(w, r, fmt.Sprintf("/devices/%d", id), err)
+		return
+	}
+	// The page lists the objects it showed. One that a Refresh found after
+	// the page was opened has no box on it and keeps its tick.
+	if v := r.FormValue("shown"); v != "" {
+		shown := map[string]bool{}
+		for _, x := range strings.Split(v, ",") {
+			shown[x] = true
+		}
+		for _, o := range before {
+			if o.Selected && !shown[strconv.FormatInt(o.ID, 10)] {
+				sel[o.ID] = true
+			}
+		}
+	}
 	if err := s.st.SaveSelection(id, sel); err != nil {
 		redirectErr(w, r, fmt.Sprintf("/devices/%d", id), err)
 		return

@@ -519,3 +519,102 @@ func TestMergeWithRules(t *testing.T) {
 		t.Errorf("new Vlan20 = %+v", o)
 	}
 }
+
+// countingSession fails every GET after the first ok ones.
+type countingSession struct {
+	snmpx.Session
+	ok, gets int
+}
+
+func (c *countingSession) Get(oids []string) ([]gosnmp.SnmpPDU, error) {
+	c.gets++
+	if c.gets > c.ok {
+		return nil, errors.New("request timeout (after 1 retries)")
+	}
+	return c.Session.Get(oids)
+}
+
+func TestPollGivesUpOnDeadDevice(t *testing.T) {
+	a := snmptest.Switch(200)
+	s, _ := a.Dial()
+	_, objs, err := snmpx.Discover(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range objs {
+		objs[i].ID, objs[i].Selected = int64(i+1), true
+	}
+	dead := &countingSession{Session: s}
+	if _, err := snmpx.PollDevice(dead, objs); err == nil || dead.gets != 2 {
+		t.Errorf("dead device: err %v after %d requests, want an error after 2", err, dead.gets)
+	}
+	dies := &countingSession{Session: s, ok: 5}
+	r, err := snmpx.PollDevice(dies, objs)
+	if err != nil || dies.gets != 8 || !r.Partial() || r.Requests-r.Failed != 5 || len(r.Samples) == 0 {
+		t.Errorf("died halfway: err %v, %d requests sent, %d of %d failed", err, dies.gets, r.Failed, r.Requests)
+	}
+}
+
+func TestDuplicateNamesKeepTheirKeys(t *testing.T) {
+	a := snmptest.New()
+	a.Set("1.3.6.1.2.1.1.5.0", "sw")
+	for _, i := range []int{2, 9, 10, 11, 30} {
+		snmptest.AddPort(a, i, "Port", 6, true)
+	}
+	for n := 0; n < 20; n++ {
+		s, _ := a.Dial()
+		_, objs, err := snmpx.Discover(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range objs {
+			want := "Port #" + o.Idx
+			if o.Idx == "2" {
+				want = "Port"
+			}
+			if o.Key != want {
+				t.Fatalf("run %d: index %s has key %q, want %q", n, o.Idx, o.Key, want)
+			}
+		}
+	}
+}
+
+// lossySession loses walks of one table.
+type lossySession struct {
+	snmpx.Session
+	lose string
+}
+
+func (l lossySession) Walk(root string) ([]gosnmp.SnmpPDU, error) {
+	if root == l.lose {
+		return nil, errors.New("request timeout (after 1 retries)")
+	}
+	return l.Session.Walk(root)
+}
+
+func TestLostWalkDoesNotRemoveSensors(t *testing.T) {
+	a := snmptest.Switch(2)
+	s, _ := a.Dial()
+	info, old, err := snmpx.Discover(s)
+	if err != nil || info.Incomplete != nil {
+		t.Fatal(err, info.Incomplete)
+	}
+	for i := range old {
+		old[i].ID, old[i].State = int64(i+1), store.StateActive
+	}
+	info, found, err := snmpx.Discover(lossySession{s, "1.3.6.1.2.1.99.1.1.1.1"})
+	if err != nil || info.Incomplete == nil {
+		t.Fatalf("loss not reported: %v", err)
+	}
+	merged := snmpx.KeepUnread(old, snmpx.Merge(old, found, true))
+	temp := false
+	for _, o := range merged {
+		if o.State == store.StateMissing {
+			t.Errorf("%s %s marked missing after a lost walk", o.Kind, o.Name)
+		}
+		temp = temp || o.Kind == snmpx.KindEntTemp
+	}
+	if !temp {
+		t.Error("the temperature sensor is gone")
+	}
+}

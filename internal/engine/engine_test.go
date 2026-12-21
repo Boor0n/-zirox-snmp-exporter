@@ -15,7 +15,7 @@ func TestBackoff(t *testing.T) {
 	cases := []struct {
 		fails int
 		want  time.Duration
-	}{{0, time.Minute}, {1, time.Minute}, {2, 2 * time.Minute}, {3, 4 * time.Minute}, {4, 8 * time.Minute}, {5, 10 * time.Minute}, {50, 10 * time.Minute}}
+	}{{0, time.Minute}, {1, time.Minute}, {2, 2 * time.Minute}, {3, 2 * time.Minute}, {4, 2 * time.Minute}, {50, 2 * time.Minute}}
 	for _, c := range cases {
 		if got := backoff(time.Minute, c.fails); got != c.want {
 			t.Errorf("backoff(1m, %d) = %v, want %v", c.fails, got, c.want)
@@ -264,5 +264,152 @@ func TestDeletedDeviceIsForgotten(t *testing.T) {
 	defer e.mu.Unlock()
 	if e.snaps[id] != nil || e.history[id] != nil || e.locks[id] != nil || !e.autoFixed[id].IsZero() {
 		t.Fatalf("state of a deleted device kept: snap=%v history=%v lock=%v", e.snaps[id], e.history[id], e.locks[id])
+	}
+}
+
+// lab is an engine with one device behind a fake agent and a movable clock.
+type lab struct {
+	st  *store.Store
+	e   *Engine
+	a   *snmptest.Agent
+	d   store.Device
+	now time.Time
+}
+
+func newLab(t *testing.T, a *snmptest.Agent) *lab {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "z.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	key, _ := secret.LoadKey("", filepath.Join(dir, "k"))
+	box, _ := secret.New(key)
+	l := &lab{st: st, a: a, now: time.Date(2026, 12, 21, 3, 0, 0, 0, time.Local)}
+	l.e = New(st, box, Options{
+		Dial: func(snmpx.Target) (snmpx.Session, error) { return a.Dial() },
+		Now:  func() time.Time { return l.now },
+	})
+	enc, _ := box.Encrypt("public")
+	c := store.Credential{Name: "c", Version: "2c", Community: enc}
+	if err := st.SaveCredential(&c); err != nil {
+		t.Fatal(err)
+	}
+	l.d = store.Device{Name: "sw", Address: "10.0.0.1", Port: 161, CredentialID: c.ID, Enabled: true}
+	if err := st.SaveDevice(&l.d); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func (l *lab) wait() {
+	for l.e.Discovering(l.d.ID) {
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestRestartSeenAfterOutage(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
+	before := &Snapshot{OK: true, HasUptime: true, Uptime: 5 * time.Minute, At: t0}
+	down := &Snapshot{At: t0.Add(10 * time.Minute)}
+	down.seenUptime, down.seenAt, _ = before.lastUptime()
+	cases := []struct {
+		name string
+		prev *Snapshot
+		up   time.Duration
+		at   time.Time
+		want bool
+	}{
+		{"restart hidden by failed polls", down, time.Minute, t0.Add(11 * time.Minute), true},
+		{"uptime already above the old one", down, 8 * time.Minute, t0.Add(15 * time.Minute), true},
+		{"outage without a restart", down, 20 * time.Minute, t0.Add(15 * time.Minute), false},
+		{"normal poll", before, 6 * time.Minute, t0.Add(time.Minute), false},
+		{"never seen", &Snapshot{At: t0}, time.Minute, t0.Add(time.Minute), false},
+	}
+	for _, c := range cases {
+		if got := restarted(c.prev, &Snapshot{OK: true, HasUptime: true, Uptime: c.up, At: c.at}); got != c.want {
+			t.Errorf("%s: restarted = %v, want %v", c.name, got, c.want)
+		}
+	}
+	wrap := &Snapshot{HasUptime: true, Uptime: uptimeWrap - 2*time.Hour, At: t0}
+	if restarted(wrap, &Snapshot{HasUptime: true, Uptime: time.Hour, At: t0.Add(3 * time.Hour)}) {
+		t.Error("a wrap of sysUpTime during an outage is not a restart")
+	}
+}
+
+func TestNextWaitKeepsCadence(t *testing.T) {
+	if got := nextWait(10*time.Second, 3*time.Second); got != 7*time.Second {
+		t.Errorf("got %v", got)
+	}
+	if got := nextWait(10*time.Second, time.Minute); got != 2*time.Second {
+		t.Errorf("overrun: got %v", got)
+	}
+}
+
+func TestFirstDiscoveryIsRetried(t *testing.T) {
+	a := snmptest.Switch(2)
+	a.Down = true
+	l := newLab(t, a)
+	if l.e.DiscoverNow(l.d.ID) == nil {
+		t.Fatal("discovery of a dead device succeeded")
+	}
+	if n := l.e.FollowUp(); n != 0 {
+		t.Fatalf("retried at once: %d", n)
+	}
+	a.Down = false
+	l.now = l.now.Add(firstDiscoveryRetry)
+	if n := l.e.FollowUp(); n != 1 {
+		t.Fatalf("not retried: %d", n)
+	}
+	l.wait()
+	if d, _ := l.st.Device(l.d.ID); d.LastDiscovery.IsZero() || d.DiscoveryError != "" {
+		t.Fatalf("device not discovered: %+v", d)
+	}
+	if n := l.e.FollowUp(); n != 0 {
+		t.Fatalf("a discovered device is retried: %d", n)
+	}
+}
+
+func TestMissingAfterRestartIsSearchedAgain(t *testing.T) {
+	a := snmptest.Switch(3)
+	l := newLab(t, a)
+	if err := l.e.DiscoverNow(l.d.ID); err != nil {
+		t.Fatal(err)
+	}
+	ids := func() map[string]store.Object {
+		m := map[string]store.Object{}
+		objs, _ := l.st.Objects(l.d.ID)
+		for _, o := range objs {
+			m[o.Key] = o
+		}
+		return m
+	}
+	orig := ids()["Ethernet1/3"]
+	if !orig.Selected {
+		t.Fatal("an up port must be ticked")
+	}
+	// The device restarts; the module with Ethernet1/3 is not up yet.
+	a.Delete("1.3.6.1.2.1.2.2.1.2.3")
+	l.e.checkConsistency(l.d, &Snapshot{HasUptime: true, Uptime: time.Hour}, &Snapshot{HasUptime: true, Uptime: time.Minute, At: l.now}, false)
+	l.wait()
+	if o := ids()["Ethernet1/3"]; o.State != store.StateMissing {
+		t.Fatalf("state = %q", o.State)
+	}
+	a.Set("1.3.6.1.2.1.2.2.1.2.3", "Ethernet1/3")
+	if n := l.e.FollowUp(); n != 0 {
+		t.Fatalf("too early: %d", n)
+	}
+	l.now = l.now.Add(recheckDelays[0])
+	if n := l.e.FollowUp(); n != 1 {
+		t.Fatalf("not searched again: %d", n)
+	}
+	l.wait()
+	if o := ids()["Ethernet1/3"]; o.State != store.StateActive || !o.Selected || o.ID != orig.ID {
+		t.Fatalf("port not restored with its tick and row: %+v, was %+v", o, orig)
+	}
+	l.now = l.now.Add(time.Hour)
+	if n := l.e.FollowUp(); n != 0 || len(l.e.rechecks) != 0 {
+		t.Fatalf("nothing is missing, started %d, planned %d", n, len(l.e.rechecks))
 	}
 }

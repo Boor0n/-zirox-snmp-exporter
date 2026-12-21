@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -197,9 +198,7 @@ func (c *deviceCollector) Collect(ch chan<- prometheus.Metric) {
 
 func emitDevice(ch chan<- prometheus.Metric, d store.Device, snap *engine.Snapshot, extraKeys, extraVals []string) {
 	constMetric := func(desc *prometheus.Desc, t prometheus.ValueType, v float64, lv ...string) {
-		if m, err := prometheus.NewConstMetric(desc, t, v, append(append([]string{}, extraVals...), lv...)...); err == nil {
-			ch <- m
-		}
+		send(ch, desc, t, v, append(append([]string{}, extraVals...), lv...))
 	}
 	withExtra := func(desc *prometheus.Desc, name, help string, keys []string) *prometheus.Desc {
 		if len(extraKeys) == 0 && desc != nil {
@@ -211,6 +210,9 @@ func emitDevice(ch chan<- prometheus.Metric, d store.Device, snap *engine.Snapsh
 	constMetric(info, prometheus.GaugeValue, 1, d.SysName, d.SysDescr, d.SysObjectID, d.Model, d.SWVersion, d.Serial)
 	if !d.LastDiscovery.IsZero() {
 		constMetric(withExtra(nil, "zirox_device_last_discovery_timestamp_seconds", "Unix time of the last full discovery (Add or Refresh).", nil), prometheus.GaugeValue, float64(d.LastDiscovery.Unix()))
+	}
+	if snap == nil && !d.LastDiscovery.IsZero() {
+		return // Zirox just started; unknown is not "down"
 	}
 	up := 0.0
 	if snap != nil && snap.OK {
@@ -257,9 +259,23 @@ func emitSample(ch chan<- prometheus.Metric, descs map[string]*prometheus.Desc, 
 	if s.Counter {
 		t = prometheus.CounterValue
 	}
-	if m, err := prometheus.NewConstMetric(desc, t, s.Value, append(append([]string{}, extraVals...), s.Values...)...); err == nil {
-		ch <- m
+	send(ch, desc, t, s.Value, append(append([]string{}, extraVals...), s.Values...))
+}
+
+// send emits one metric. Prometheus refuses labels that are not UTF-8, and
+// devices return port descriptions in whatever encoding they were typed in
+// (CP1251, KOI8-R): bad bytes are replaced instead of losing the series.
+func send(ch chan<- prometheus.Metric, desc *prometheus.Desc, t prometheus.ValueType, v float64, labels []string) {
+	m, err := prometheus.NewConstMetric(desc, t, v, labels...)
+	if err != nil {
+		for i := range labels {
+			labels[i] = strings.ToValidUTF8(labels[i], "\uFFFD")
+		}
+		if m, err = prometheus.NewConstMetric(desc, t, v, labels...); err != nil {
+			return
+		}
 	}
+	ch <- m
 }
 
 type allCollector struct {

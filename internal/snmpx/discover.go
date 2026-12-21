@@ -1,8 +1,11 @@
 package snmpx
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,6 +76,35 @@ type SystemInfo struct {
 	SysObjectID string
 	SysName     string
 	Identity
+	// Incomplete is the first request of a discovery that got no answer after
+	// the interfaces were read; some objects may not have been found.
+	Incomplete error
+}
+
+// lossSession remembers the first request that got no answer. Best-effort
+// lookups ignore errors, but "no answer" must not be taken for "not there".
+type lossSession struct {
+	Session
+	err error
+}
+
+func (s *lossSession) note(err error) {
+	var se *StatusError
+	if err != nil && s.err == nil && !errors.As(err, &se) {
+		s.err = err
+	}
+}
+
+func (s *lossSession) Walk(root string) ([]gosnmp.SnmpPDU, error) {
+	p, err := s.Session.Walk(root)
+	s.note(err)
+	return p, err
+}
+
+func (s *lossSession) Get(oids []string) ([]gosnmp.SnmpPDU, error) {
+	p, err := s.Session.Get(oids)
+	s.note(err)
+	return p, err
 }
 
 // Discover walks the device once and returns everything that can be polled.
@@ -103,6 +135,8 @@ func Discover(s Session) (SystemInfo, []store.Object, error) {
 	if err != nil {
 		return info, nil, err
 	}
+	ls := &lossSession{Session: s}
+	s = ls
 	discoverNeighbors(s, ifs)
 	objs = append(objs, ifs...)
 	// Health objects are best effort: a device that lacks a MIB returns nothing.
@@ -114,6 +148,7 @@ func Discover(s Session) (SystemInfo, []store.Object, error) {
 	}
 	objs = append(objs, discoverHardware(s, haveMem)...)
 	objs = append(objs, discoverCustom(s)...)
+	info.Incomplete = ls.err
 	return info, uniqueKeys(objs), nil
 }
 
@@ -295,7 +330,16 @@ func discoverHealth(s Session) []store.Object {
 }
 
 // uniqueKeys makes kind+key unique, so two ports with the same name both survive.
+// The lowest index keeps the plain name: the tables are read into maps, and
+// without the sort the names, and the ticks with them, would change places
+// on every Refresh.
 func uniqueKeys(objs []store.Object) []store.Object {
+	slices.SortStableFunc(objs, func(a, b store.Object) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		return compareIdx(a.Idx, b.Idx)
+	})
 	seen := map[string]bool{}
 	for i := range objs {
 		o := &objs[i]
@@ -308,6 +352,39 @@ func uniqueKeys(objs []store.Object) []store.Object {
 		seen[o.Kind+"\x00"+o.Key] = true
 	}
 	return objs
+}
+
+// compareIdx orders SNMP indexes ("2" before "10", "1.9" before "1.10").
+func compareIdx(a, b string) int {
+	return slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), func(x, y string) int {
+		if c := cmp.Compare(len(x), len(y)); c != 0 {
+			return c // numbers without leading zeros
+		}
+		return strings.Compare(x, y)
+	})
+}
+
+// KeepUnread undoes "missing" for objects a discovery with lost requests did
+// not find: nobody said they are gone, so they stay polled. Ports are left
+// alone, since a discovery without the interface tables fails as a whole.
+func KeepUnread(old, merged []store.Object) []store.Object {
+	prev := make(map[int64]store.Object, len(old))
+	for _, o := range old {
+		prev[o.ID] = o
+	}
+	for i := range merged {
+		o := &merged[i]
+		p, ok := prev[o.ID]
+		if !ok || o.ID == 0 {
+			continue
+		}
+		if o.Kind != KindIf {
+			o.State = p.State
+		} else if o.Neighbor == "" {
+			o.Neighbor, o.NeighborPort, o.NeighborProto = p.Neighbor, p.NeighborPort, p.NeighborProto
+		}
+	}
+	return merged
 }
 
 // Merge combines a fresh discovery with what the device had before.
@@ -328,10 +405,12 @@ func MergeWithRules(old, found []store.Object, autoSelect bool, rules store.Rule
 		prev[o.Kind+"\x00"+o.Key] = o
 	}
 	first := len(old) == 0
+	_, onlyPresets := presets[store.PresetKey(store.PresetRest, "")]
 	out := make([]store.Object, 0, len(found))
 	for _, o := range found {
 		k := o.Kind + "\x00" + o.Key
 		if p, ok := prev[k]; ok {
+			o.ID = p.ID
 			o.Selected = p.Selected
 			o.Role = p.Role
 			// A known port that just got a neighbour in Zirox (also: the
@@ -358,6 +437,8 @@ func MergeWithRules(old, found []store.Object, autoSelect bool, rules store.Rule
 			}
 			if p, ok := presets[store.PresetKey(o.Kind, o.Key)]; ok {
 				o.Selected, o.Role = p.Selected, p.Role
+			} else if first && onlyPresets {
+				o.Selected = false
 			}
 			o.State = store.StateNew
 			if first {

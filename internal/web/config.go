@@ -16,6 +16,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/Boor0n/zirox-snmp-exporter/internal/snmpx"
 	"github.com/Boor0n/zirox-snmp-exporter/internal/store"
 )
 
@@ -99,8 +100,9 @@ type cfgDevice struct {
 	Credential  string `yaml:"credential"`
 	Profile     string `yaml:"profile,omitempty"`
 	IntervalSec int    `yaml:"interval_sec,omitempty"`
-	// Polled lists the ticked objects as "kind:key"; nil leaves ticks alone.
-	Polled []string `yaml:"polled,omitempty"`
+	// Polled lists the ticked objects as "kind:key"; nil leaves ticks alone,
+	// an empty list unticks everything.
+	Polled *[]string `yaml:"polled,omitempty"`
 	// Roles maps "kind:key" to a port role.
 	Roles map[string]string `yaml:"roles,omitempty"`
 }
@@ -199,13 +201,17 @@ func (s *Server) exportConfig(withSecrets bool) (*Setup, error) {
 		if err != nil {
 			return nil, err
 		}
+		polled := []string{}
+		if len(objs) > 0 {
+			x.Polled = &polled
+		}
 		for _, o := range objs {
 			if o.State == store.StateMissing {
 				continue
 			}
 			ref := objRef(o, customName)
 			if o.Selected {
-				x.Polled = append(x.Polled, ref)
+				polled = append(polled, ref)
 			}
 			if o.Role != "" {
 				if x.Roles == nil {
@@ -413,6 +419,10 @@ func (s *Server) importConfig(c *Setup, apply bool) (*importResult, error) {
 	for _, x := range c.CustomOIDs {
 		id, exists := existingCustom[x.Name]
 		co := store.CustomOID{ID: id, Name: x.Name, Help: x.Help, OID: x.OID, Mode: x.Mode, NameOID: x.NameOID, Counter: x.Counter, Scale: x.Scale, AutoSelect: x.AutoSelect}
+		if err := snmpx.CheckCustom(&co); err != nil {
+			ir.fail("Custom OID %s: %v", x.Name, err)
+			continue
+		}
 		if exists {
 			ir.add("Custom OID %s: updated", x.Name)
 		} else {
@@ -424,6 +434,13 @@ func (s *Server) importConfig(c *Setup, apply bool) (*importResult, error) {
 				continue
 			}
 			customKind[x.Name] = co.Kind()
+		}
+	}
+
+	if apply && len(c.CustomOIDs) > 0 {
+		// Before the devices: their discovery looks for these OIDs.
+		if err := s.reloadCustom(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -493,7 +510,10 @@ func tickNote(x cfgDevice) string {
 	if x.Polled == nil && len(x.Roles) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(", %d objects ticked, %d roles", len(x.Polled), len(x.Roles))
+	if x.Polled == nil {
+		return fmt.Sprintf(", %d roles", len(x.Roles))
+	}
+	return fmt.Sprintf(", %d objects ticked, %d roles", len(*x.Polled), len(x.Roles))
 }
 
 // applyDeviceTicks sets the ticks and roles of a device's known objects to
@@ -514,9 +534,11 @@ func (s *Server) applyDeviceTicks(d store.Device, x cfgDevice, customKind map[st
 		}
 		return want[k]
 	}
-	for _, ref := range x.Polled {
-		if p := get(ref); p != nil {
-			p.Selected = true
+	if x.Polled != nil {
+		for _, ref := range *x.Polled {
+			if p := get(ref); p != nil {
+				p.Selected = true
+			}
 		}
 	}
 	for ref, role := range x.Roles {
@@ -552,6 +574,9 @@ func (s *Server) applyDeviceTicks(d store.Device, x cfgDevice, customKind map[st
 		}
 	}
 	var rest []store.Preset
+	if len(objs) == 0 && x.Polled != nil {
+		rest = append(rest, store.Preset{Kind: store.PresetRest})
+	}
 	for _, p := range want {
 		rest = append(rest, *p)
 	}

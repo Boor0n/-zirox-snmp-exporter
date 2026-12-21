@@ -764,6 +764,9 @@ func (s *Store) SaveDevice(d *Device) error {
 	if d.Port == 0 {
 		d.Port = 161
 	}
+	if d.Port < 1 || d.Port > 65535 {
+		return fmt.Errorf("port %d is not between 1 and 65535", d.Port)
+	}
 	if d.IntervalSec > 0 {
 		d.IntervalSec = max(d.IntervalSec, MinIntervalSec)
 	}
@@ -834,17 +837,53 @@ func (s *Store) ApplyDiscovery(d Device, objs []Object) error {
 		d.SysName, d.SysDescr, d.SysObjectID, d.Model, d.SWVersion, d.Serial, time.Now().Unix(), d.ID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM objects WHERE device_id=?`, d.ID); err != nil {
-		return err
+	// Known objects keep their row, so a device page opened before the
+	// discovery still names the right ones when it is submitted.
+	keep := map[int64]bool{}
+	for _, o := range objs {
+		keep[o.ID] = true
 	}
-	stmt, err := tx.Prepare(`INSERT INTO objects(device_id,kind,key,idx,name,descr,alias,if_type,speed_mbps,oper_status,factor,selected,state,role,neighbor,neighbor_port,neighbor_proto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	var gone []int64
+	rows, err := tx.Query(`SELECT id FROM objects WHERE device_id=?`, d.ID)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if !keep[id] {
+			gone = append(gone, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range gone {
+		if _, err := tx.Exec(`DELETE FROM objects WHERE id=?`, id); err != nil {
+			return err
+		}
+	}
+	ins, err := tx.Prepare(`INSERT INTO objects(device_id,kind,key,idx,name,descr,alias,if_type,speed_mbps,oper_status,factor,selected,state,role,neighbor,neighbor_port,neighbor_proto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer ins.Close()
+	upd, err := tx.Prepare(`UPDATE objects SET idx=?,name=?,descr=?,alias=?,if_type=?,speed_mbps=?,oper_status=?,factor=?,selected=?,state=?,role=?,neighbor=?,neighbor_port=?,neighbor_proto=? WHERE id=? AND device_id=?`)
+	if err != nil {
+		return err
+	}
+	defer upd.Close()
 	for _, o := range objs {
-		if _, err := stmt.Exec(d.ID, o.Kind, o.Key, o.Idx, o.Name, o.Descr, o.Alias, o.IfType, o.SpeedMbps, o.OperStatus, o.Factor, o.Selected, o.State, o.Role, o.Neighbor, o.NeighborPort, o.NeighborProto); err != nil {
-			return fmt.Errorf("insert %s/%s: %w", o.Kind, o.Key, err)
+		if o.ID != 0 {
+			_, err = upd.Exec(o.Idx, o.Name, o.Descr, o.Alias, o.IfType, o.SpeedMbps, o.OperStatus, o.Factor, o.Selected, o.State, o.Role, o.Neighbor, o.NeighborPort, o.NeighborProto, o.ID, d.ID)
+		} else {
+			_, err = ins.Exec(d.ID, o.Kind, o.Key, o.Idx, o.Name, o.Descr, o.Alias, o.IfType, o.SpeedMbps, o.OperStatus, o.Factor, o.Selected, o.State, o.Role, o.Neighbor, o.NeighborPort, o.NeighborProto)
+		}
+		if err != nil {
+			return fmt.Errorf("save %s/%s: %w", o.Kind, o.Key, err)
 		}
 	}
 	return tx.Commit()

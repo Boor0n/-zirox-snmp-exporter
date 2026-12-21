@@ -17,8 +17,10 @@ import (
 	"github.com/Boor0n/zirox-snmp-exporter/internal/store"
 )
 
-// maxBackoff caps how far polling of an unreachable device slows down.
-const maxBackoff = 10 * time.Minute
+// maxBackoff caps how far polling of an unreachable device slows down. A
+// poll of a dead device costs two requests, so the cap is short: it is also
+// how long a device that came back can stay without values.
+const maxBackoff = 2 * time.Minute
 
 // Snapshot is the latest poll result of one device.
 type Snapshot struct {
@@ -52,7 +54,35 @@ type Snapshot struct {
 	PrevAt time.Time
 	// DownSince is when the device stopped answering (zero while it answers).
 	DownSince time.Time
+
+	// seenUptime is the last sysUpTime the device reported and seenAt when,
+	// carried over failed polls: a restart usually shows as an outage first.
+	seenUptime time.Duration
+	seenAt     time.Time
 }
+
+// lastUptime is the newest sysUpTime known at this snapshot and its time.
+func (s *Snapshot) lastUptime() (up time.Duration, at time.Time, ok bool) {
+	if s.HasUptime {
+		return s.Uptime, s.At, true
+	}
+	return s.seenUptime, s.seenAt, !s.seenAt.IsZero()
+}
+
+// recheckDelays is when a device is looked at again after an automatic
+// refresh. Right after a restart line cards, stack members and sensors may
+// not be up yet; whatever is ticked but still missing is searched again.
+var recheckDelays = []time.Duration{5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+
+type recheck struct {
+	at    time.Time
+	n     int  // index into recheckDelays
+	force bool // refresh once even when nothing ticked is missing
+}
+
+// firstDiscoveryRetry is how often an added device that has never been
+// discovered (it was down, or Zirox restarted meanwhile) is tried again.
+const firstDiscoveryRetry = 10 * time.Minute
 
 // autoFixPause is the shortest time between two automatic refreshes of one
 // device triggered by a reboot or an ifIndex shift.
@@ -117,6 +147,8 @@ type Engine struct {
 	running   map[int64]bool // discovery in progress
 	autoTried map[int64]time.Time
 	autoFixed map[int64]time.Time // last reboot/shift triggered refresh
+	rechecks  map[int64]recheck
+	discTried map[int64]time.Time // last failed discovery of a device never discovered
 	history   map[int64]*availability
 	wg        sync.WaitGroup
 	discCount int
@@ -152,6 +184,8 @@ func New(st *store.Store, box *secret.Box, o Options) *Engine {
 		arCheck: o.AutoRefreshCheck, now: o.Now,
 		autoTried: map[int64]time.Time{},
 		autoFixed: map[int64]time.Time{},
+		rechecks:  map[int64]recheck{},
+		discTried: map[int64]time.Time{},
 		history:   map[int64]*availability{},
 		pollSem:   make(chan struct{}, o.MaxConcurrentPolls),
 		discSem:   make(chan struct{}, o.MaxConcurrentDiscovery),
@@ -186,8 +220,79 @@ func (e *Engine) autoRefreshLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			e.AutoRefreshDue()
+			e.FollowUp()
 		}
 	}
+}
+
+// FollowUp finishes discoveries that could not be completed: devices never
+// discovered are tried again, and devices refreshed after a restart are
+// refreshed once more while ticked objects are missing. It returns how many
+// discoveries were started.
+func (e *Engine) FollowUp() int {
+	devs, err := e.st.Devices()
+	if err != nil {
+		e.log.Error("follow-up refresh", "err", err)
+		return 0
+	}
+	now := e.now()
+	started := 0
+	for _, d := range devs {
+		if !d.Enabled {
+			continue
+		}
+		e.mu.Lock()
+		tried := e.discTried[d.ID]
+		rc, planned := e.rechecks[d.ID]
+		running := e.running[d.ID]
+		e.mu.Unlock()
+		if running {
+			continue
+		}
+		if d.LastDiscovery.IsZero() {
+			if (tried.IsZero() || now.Sub(tried) >= firstDiscoveryRetry) && e.Refresh(d.ID) {
+				started++
+			}
+			continue
+		}
+		if !planned || now.Before(rc.at) {
+			continue
+		}
+		missing, err := e.missingTicked(d.ID)
+		if err != nil {
+			e.log.Error("follow-up refresh", "device", d.Name, "err", err)
+			continue
+		}
+		refresh := (missing > 0 || rc.force) && e.Refresh(d.ID)
+		e.mu.Lock()
+		if rc.n++; missing == 0 || rc.n >= len(recheckDelays) {
+			delete(e.rechecks, d.ID)
+		} else {
+			rc.at = now.Add(recheckDelays[rc.n])
+			e.rechecks[d.ID] = rc
+		}
+		e.mu.Unlock()
+		if refresh {
+			started++
+			reason := fmt.Sprintf("%d ticked objects still missing after the last one", missing)
+			if missing == 0 {
+				reason = "the first discovery lost some answers"
+			}
+			_ = e.st.AddAudit("system", "automatic refresh", d.Name, reason)
+		}
+	}
+	return started
+}
+
+func (e *Engine) missingTicked(id int64) (int, error) {
+	objs, err := e.st.Objects(id)
+	n := 0
+	for _, o := range objs {
+		if o.Selected && o.State == store.StateMissing {
+			n++
+		}
+	}
+	return n, err
 }
 
 // AutoRefreshDue starts discovery of every device that is due for a
@@ -348,6 +453,8 @@ func (e *Engine) forgetLocked(id int64) {
 	delete(e.history, id)
 	delete(e.autoTried, id)
 	delete(e.autoFixed, id)
+	delete(e.rechecks, id)
+	delete(e.discTried, id)
 	if !e.running[id] {
 		delete(e.locks, id)
 	}
@@ -362,6 +469,10 @@ func (e *Engine) reload(d store.Device, immediate bool) {
 	if cancel, ok := e.loops[d.ID]; ok {
 		cancel()
 		delete(e.loops, d.ID)
+	}
+	if d.LastDiscovery.IsZero() {
+		// Settings or credentials changed: try the first discovery again soon.
+		delete(e.discTried, d.ID)
 	}
 	if e.ctx == nil || !d.Enabled || d.LastDiscovery.IsZero() {
 		if !d.Enabled {
@@ -469,10 +580,11 @@ func (e *Engine) loop(ctx context.Context, id int64, immediate, fast bool) {
 		case <-time.After(wait):
 		}
 		var res snmpx.PollResult
-		start := time.Now()
+		woke := time.Now()
+		start := woke
 		err := terr
 		if err == nil {
-			res, err = e.pollOnce(ctx, id, target, objs)
+			res, start, err = e.pollOnce(ctx, id, target, objs)
 		}
 		if ctx.Err() != nil {
 			return
@@ -481,6 +593,7 @@ func (e *Engine) loop(ctx context.Context, id int64, immediate, fast bool) {
 		prev := prevOf()
 		if prev != nil {
 			snap.LastReboot = prev.LastReboot
+			snap.seenUptime, snap.seenAt, _ = prev.lastUptime()
 			if prev.OK {
 				snap.Prev, snap.PrevAt = prev.Samples, prev.At
 			} else {
@@ -535,14 +648,30 @@ func (e *Engine) loop(ctx context.Context, id int64, immediate, fast bool) {
 			}
 			e.checkConsistency(d, prev, snap, fast)
 		}
+		// Checked under the lock that Reload cancels with, so a loop that was
+		// just stopped cannot bring back the values of a deleted device.
+		e.mu.Lock()
+		stopped := ctx.Err() != nil
+		if !stopped {
+			snaps[id] = snap
+		}
+		e.mu.Unlock()
+		if stopped {
+			return
+		}
 		if !fast {
 			e.record(id, start, snap.OK)
 		}
-		e.mu.Lock()
-		snaps[id] = snap
-		e.mu.Unlock()
-		wait = backoff(eff.Interval, fails)
+		wait = nextWait(backoff(eff.Interval, fails), time.Since(woke))
 	}
+}
+
+// nextWait keeps polls period apart from start to start, as Prometheus
+// scrapes them; otherwise every poll drifts by its own duration and some
+// scrapes see the same counters twice. A poll that does not fit still
+// leaves the device a fifth of the period in peace.
+func nextWait(period, took time.Duration) time.Duration {
+	return max(period-took, period/5)
 }
 
 func backoff(interval time.Duration, fails int) time.Duration {
@@ -557,7 +686,7 @@ func backoff(interval time.Duration, fails int) time.Duration {
 // for them, at most once per autoFixPause per device.
 func (e *Engine) checkConsistency(d store.Device, prev, snap *Snapshot, fast bool) {
 	rebooted := false
-	if !fast && snap.HasUptime && prev != nil && prev.HasUptime && snap.Uptime < prev.Uptime && prev.Uptime < uptimeWrap-time.Hour {
+	if !fast && prev != nil && restarted(prev, snap) {
 		rebooted = true
 		snap.LastReboot = snap.At.Add(-snap.Uptime)
 		e.log.Warn("device restarted", "device", d.Name, "uptime", snap.Uptime.Round(time.Second))
@@ -573,6 +702,9 @@ func (e *Engine) checkConsistency(d store.Device, prev, snap *Snapshot, fast boo
 	if due {
 		e.autoFixed[d.ID] = now
 	}
+	if rebooted {
+		e.rechecks[d.ID] = recheck{at: now.Add(recheckDelays[0])}
+	}
 	e.mu.Unlock()
 	if !due {
 		return
@@ -587,6 +719,26 @@ func (e *Engine) checkConsistency(d store.Device, prev, snap *Snapshot, fast boo
 	}
 }
 
+// restarted reports whether the device restarted between two snapshots. The
+// polls in between may have failed, and the outage may have been longer than
+// the uptime before it, so the uptime is compared with what it should be by now.
+func restarted(prev, snap *Snapshot) bool {
+	up, at, ok := prev.lastUptime()
+	if !ok || !snap.HasUptime {
+		return false
+	}
+	var elapsed time.Duration
+	if !at.IsZero() && snap.At.After(at) {
+		elapsed = snap.At.Sub(at)
+	}
+	if up+elapsed >= uptimeWrap-time.Hour {
+		return false // the 32-bit counter wrapped
+	}
+	// Device clocks drift and polls wait for their turn; allow for both.
+	slack := time.Minute + elapsed/50
+	return snap.Uptime < up || snap.Uptime+slack < up+elapsed
+}
+
 func shortNames(names []string) string {
 	const max = 5
 	if len(names) <= max {
@@ -595,22 +747,30 @@ func shortNames(names []string) string {
 	return strings.Join(names[:max], ", ") + fmt.Sprintf(" and %d more", len(names)-max)
 }
 
-func (e *Engine) pollOnce(ctx context.Context, id int64, t snmpx.Target, objs []store.Object) (snmpx.PollResult, error) {
-	select {
-	case e.pollSem <- struct{}{}:
-	case <-ctx.Done():
-		return snmpx.PollResult{}, ctx.Err()
-	}
-	defer func() { <-e.pollSem }()
+// pollOnce polls a device when it is its turn and returns when it began.
+func (e *Engine) pollOnce(ctx context.Context, id int64, t snmpx.Target, objs []store.Object) (snmpx.PollResult, time.Time, error) {
+	// The device first, then a poll slot: a device in a long discovery must
+	// not hold slots that other devices could use.
 	l := e.deviceLock(id)
 	l.Lock()
 	defer l.Unlock()
+	select {
+	case e.pollSem <- struct{}{}:
+	case <-ctx.Done():
+		return snmpx.PollResult{}, time.Now(), ctx.Err()
+	}
+	defer func() { <-e.pollSem }()
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		return snmpx.PollResult{}, start, err
+	}
 	s, err := e.dial(t)
 	if err != nil {
-		return snmpx.PollResult{}, err
+		return snmpx.PollResult{}, start, err
 	}
 	defer s.Close()
-	return snmpx.PollDevice(s, objs)
+	res, err := snmpx.PollDevice(s, objs)
+	return res, start, err
 }
 
 // Snapshot returns the latest poll result of a device, or nil.
@@ -678,6 +838,11 @@ func (e *Engine) DiscoverNow(id int64) error {
 			msg = snmpx.Explain(err, c.Version, snmpx.SourceAddress(d.Address)).Error()
 		}
 		_ = e.st.SetDiscoveryError(id, msg)
+		if d.LastDiscovery.IsZero() {
+			e.mu.Lock()
+			e.discTried[id] = e.now()
+			e.mu.Unlock()
+		}
 		return err
 	}
 	e.Reload(id)
@@ -719,7 +884,17 @@ func (e *Engine) discover(d store.Device) error {
 	if err != nil {
 		return err
 	}
-	if err := e.st.ApplyDiscovery(d, snmpx.MergeWithRules(old, found, eff.AutoSelectUp, rules, d.Group, presets)); err != nil {
+	merged := snmpx.MergeWithRules(old, found, eff.AutoSelectUp, rules, d.Group, presets)
+	if info.Incomplete != nil {
+		e.log.Warn("discovery incomplete, objects not found this time are kept", "device", d.Name, "err", info.Incomplete)
+		merged = snmpx.KeepUnread(old, merged)
+		if len(old) == 0 {
+			e.mu.Lock()
+			e.rechecks[d.ID] = recheck{at: e.now().Add(recheckDelays[0]), n: len(recheckDelays) - 1, force: true}
+			e.mu.Unlock()
+		}
+	}
+	if err := e.st.ApplyDiscovery(d, merged); err != nil {
 		return err
 	}
 	if len(presets) > 0 {
