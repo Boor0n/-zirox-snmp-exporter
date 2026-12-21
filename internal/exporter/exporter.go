@@ -3,6 +3,7 @@
 package exporter
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/Boor0n/zirox-snmp-exporter/internal/engine"
@@ -39,13 +41,14 @@ func (x *Exporter) Register(mux *http.ServeMux) {
 	mux.Handle("GET /sd", x.auth(http.HandlerFunc(x.sd)))
 	mux.Handle("GET /metrics/all", x.auth(http.HandlerFunc(x.all)))
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}), &selfCollector{x: x})
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), &selfCollector{x: x})
 	mux.Handle("GET /metrics", x.auth(promhttp.HandlerFor(reg, promhttp.HandlerOpts{})))
 }
 
 func (x *Exporter) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if x.Token != "" && r.Header.Get("Authorization") != "Bearer "+x.Token {
+		got := []byte(r.Header.Get("Authorization"))
+		if x.Token != "" && subtle.ConstantTimeCompare(got, []byte("Bearer "+x.Token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

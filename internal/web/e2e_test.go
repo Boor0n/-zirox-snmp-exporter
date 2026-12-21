@@ -1000,7 +1000,7 @@ func TestAPITokenExpiry(t *testing.T) {
 		t.Fatalf("fresh token: %d", code)
 	}
 	ts, _ := e.st.APITokens()
-	if len(ts) != 1 || ts[0].Expires.Sub(time.Now()) < 29*24*time.Hour {
+	if len(ts) != 1 || time.Until(ts[0].Expires) < 29*24*time.Hour {
 		t.Fatalf("expiry not stored: %+v", ts)
 	}
 	if _, page := e.get("/users"); !strings.Contains(page, ts[0].Expires.Format("2006-01-02")) {

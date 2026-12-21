@@ -384,13 +384,6 @@ func communityWarning(c store.Credential, en *engine.Engine) string {
 	return snmpx.CommunityWarning(c.Community)
 }
 
-func firstLine(s string) string {
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
 // ObjectGroup is one section of the device card.
 type ObjectGroup struct {
 	Category string

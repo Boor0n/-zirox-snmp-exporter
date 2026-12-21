@@ -307,8 +307,11 @@ func (e *Engine) ReloadAll() error {
 		if !keep[id] {
 			cancel()
 			delete(e.loops, id)
-			delete(e.snaps, id)
-			delete(e.fastSnaps, id)
+		}
+	}
+	for id := range e.snaps {
+		if !keep[id] {
+			e.forgetLocked(id)
 		}
 	}
 	e.mu.Unlock()
@@ -325,8 +328,7 @@ func (e *Engine) Reload(id int64) {
 			cancel()
 			delete(e.loops, id)
 		}
-		delete(e.snaps, id)
-		delete(e.fastSnaps, id)
+		e.forgetLocked(id)
 		e.mu.Unlock()
 		return
 	}
@@ -335,6 +337,20 @@ func (e *Engine) Reload(id int64) {
 		return
 	}
 	e.reload(d, true)
+}
+
+// forgetLocked drops everything kept in memory about a deleted device, so
+// adding and deleting devices over months does not grow the process.
+// e.mu must be held. The per-device lock stays while a discovery runs.
+func (e *Engine) forgetLocked(id int64) {
+	delete(e.snaps, id)
+	delete(e.fastSnaps, id)
+	delete(e.history, id)
+	delete(e.autoTried, id)
+	delete(e.autoFixed, id)
+	if !e.running[id] {
+		delete(e.locks, id)
+	}
 }
 
 // reload restarts a device's loop. Without immediate, the loop keeps the

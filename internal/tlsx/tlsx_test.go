@@ -31,8 +31,7 @@ func TestSelfSigned(t *testing.T) {
 	if !s.SelfSigned || len(s.Fingerprint) != 95 || time.Until(s.NotAfter) < 9*365*24*time.Hour {
 		t.Fatalf("setup = %+v", s)
 	}
-	pemBytes, err := os.ReadFile(s.CertFile)
-	if err != nil {
+	if _, err := os.ReadFile(s.CertFile); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := os.Stat(filepath.Join(dir, "tls", "zirox.key")); st == nil || st.Mode().Perm() != 0o600 {
@@ -49,7 +48,7 @@ func TestSelfSigned(t *testing.T) {
 	if err != nil || s3.Fingerprint == s.Fingerprint {
 		t.Fatalf("certificate not renewed for a new name: %v", err)
 	}
-	pemBytes, _ = os.ReadFile(s3.CertFile)
+	pemBytes, _ := os.ReadFile(s3.CertFile)
 
 	// A client that trusts the downloaded certificate connects by name and by IP.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

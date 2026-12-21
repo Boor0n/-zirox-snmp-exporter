@@ -160,6 +160,9 @@ func run(log *slog.Logger) error {
 		Addr:              env("ZIROX_LISTEN", ":9116"),
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		// Bounds slow clients; uploads (config, CSV) are at most a few MB.
+		ReadTimeout: 2 * time.Minute,
+		IdleTimeout: 2 * time.Minute,
 	}
 	if tl != nil {
 		srv.TLSConfig = tl.Config

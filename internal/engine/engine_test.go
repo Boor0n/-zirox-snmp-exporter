@@ -239,3 +239,30 @@ func TestHistory(t *testing.T) {
 		t.Errorf("states: last %s, -1h %s, first %s", h[len(h)-1].State(), h[len(h)-3].State(), h[0].State())
 	}
 }
+
+func TestDeletedDeviceIsForgotten(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "z.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key, _ := secret.LoadKey("", filepath.Join(dir, "k"))
+	box, _ := secret.New(key)
+	e := New(st, box, Options{})
+	const id = 42
+	e.record(id, time.Now(), true)
+	e.deviceLock(id)
+	e.mu.Lock()
+	e.snaps[id] = &Snapshot{OK: true}
+	e.autoFixed[id] = time.Now()
+	e.mu.Unlock()
+
+	e.Reload(id) // the device is not in the database any more
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.snaps[id] != nil || e.history[id] != nil || e.locks[id] != nil || !e.autoFixed[id].IsZero() {
+		t.Fatalf("state of a deleted device kept: snap=%v history=%v lock=%v", e.snaps[id], e.history[id], e.locks[id])
+	}
+}

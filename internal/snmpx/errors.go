@@ -90,7 +90,7 @@ func Explain(err error, version, source string) Explained {
 		return Explained{ProblemAuthz, "The device refused access (" + statusName(se.Status) + ")",
 			"The community or v3 user is accepted but its view does not allow these OIDs. On Cisco check 'snmp-server community <name> view <view> RO <acl>'. A community containing '@' is read by Cisco as community@context", raw}
 	case errors.As(err, &se) && se.Status == gosnmp.TooBig:
-		return Explained{ProblemTooBig, "The answer was too big for one packet", "Lower the number of OIDs per request or check the MTU on the path", raw}
+		return Explained{ProblemTooBig, "The answer was too big for one packet", "Zirox already splits such requests, so even small answers do not fit: on Cisco IOS raise 'snmp-server packetsize 4096', and check the MTU on the path", raw}
 	case errors.As(err, &se):
 		return Explained{ProblemGenErr, "The device answered with " + statusName(se.Status), "The agent could not read some values; usually a device-side bug. Try Refresh", raw}
 	case errors.Is(err, gosnmp.ErrUnknownUsername):
