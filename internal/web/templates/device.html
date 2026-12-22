@@ -65,6 +65,7 @@
 </nav>
 {{if .CanEdit}}<p class="muted small hint">Tick what Zirox should poll and press <b>Apply</b>. Click a row to tick it; Shift+click ticks a range.</p>{{end}}
 <form method="post" action="/devices/{{$d.ID}}/selection" id="sel" data-live="/devices/{{$d.ID}}/live">
+  <input type="hidden" name="shown" value="{{.Shown}}">
   <div class="toolbar sticky">
     <input type="search" placeholder="Filter: name, description" aria-label="Filter objects" data-filter-text>
     <label class="check"><input type="checkbox" data-filter-up> up only</label>

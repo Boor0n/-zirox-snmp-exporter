@@ -14,6 +14,11 @@ type Preset struct {
 	Role     string
 }
 
+// PresetRest is the kind of a preset (with an empty key) that says the
+// presets are the complete list of ticks: whatever else the first discovery
+// finds stays unticked.
+const PresetRest = "*"
+
 // PresetKey is the map key of a preset: kind and object key.
 func PresetKey(kind, key string) string { return kind + "\x00" + key }
 

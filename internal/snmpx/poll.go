@@ -4,6 +4,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gosnmp/gosnmp"
+
 	"github.com/Boor0n/zirox-snmp-exporter/internal/store"
 )
 
@@ -31,6 +33,14 @@ const IfNeighborMetric = "zirox_if_neighbor_info"
 const (
 	oidIfNameCol  = "1.3.6.1.2.1.31.1.1.1.1"
 	oidIfAliasCol = "1.3.6.1.2.1.31.1.1.1.18"
+)
+
+// Requests that fail in a row before a poll gives up: at the start, when the
+// device has not answered anything yet, and later. Each one costs the full
+// timeout, and a large switch needs a hundred requests or more.
+const (
+	giveUpSilent = 2
+	giveUpLater  = 3
 )
 
 type wanted struct {
@@ -150,10 +160,17 @@ func PollDevice(s Session, objs []store.Object) (PollResult, error) {
 		w wanted
 		v float64
 	}
+	inRow := 0
 	for _, c := range chunks {
+		silent := res.Failed == res.Requests // nothing answered so far
 		res.Requests++
-		pdus, err := s.Get(c.oids)
+		var pdus []gosnmp.SnmpPDU
+		err := res.Err // of a poll given up: the rest counts as lost
+		if inRow < giveUpSilent || !silent && inRow < giveUpLater {
+			pdus, err = s.Get(c.oids)
+		}
 		if err != nil {
+			inRow++
 			res.Failed++
 			if res.Err == nil {
 				res.Err = err
@@ -166,6 +183,7 @@ func PollDevice(s Session, objs []store.Object) (PollResult, error) {
 			}
 			continue
 		}
+		inRow = 0
 		for _, gi := range c.groups {
 			answered[gi] = true
 		}
